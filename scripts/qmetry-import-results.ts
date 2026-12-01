@@ -8,6 +8,7 @@
  *   node scripts/qmetry-import-results.ts --report playwright-report/results.json --cycle PROJ-TR-2 \
  *        [--push-log docs/test-cases/proj-123-qmetry-push.json] [--environment Staging] [--build 1.4.0] \
  *        [--story PROJ-123] [--out qmetry-junit.xml] [--allow-unmapped] [--allow-new-cases] [--dry-run]
+ *        [--publish-log docs/test-cases/proj-123-api-publish.json]
  *
  * How tests are matched to QMetry test cases (see "Playwright results in CI" in README.md):
  *   - Tag each Playwright test with its QMetry key:   test('...', { tag: '@PROJ-TC-3' }, ...)
@@ -25,13 +26,18 @@
  * back to QTM_API_TOKEN. Read from the environment or from a `.env` file in the working directory.
  * QTM_AUTOMATION_BASE_URL overrides https://qtmcloud.qmetry.com/rest/api/automation for other regions.
  *
+ * --publish-log records every import of a report (its SHA-256, cycle, counts) and refuses to import the
+ * same report twice, so a reviewed run is published once. A dry run only reads it.
+ *
  * Exit codes: 0 imported, 1 import or network failure, 2 key missing, 3 bad input or unmapped tests,
- * 5 QMetry created new test cases (a key did not match; check for duplicates).
+ * 5 QMetry created new test cases (a key did not match; check for duplicates), 6 this report was
+ * already published (per --publish-log).
  * Test failures do not change the exit code: Playwright's own step reports those.
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
 const DEFAULT_BASE_URL = "https://qtmcloud.qmetry.com/rest/api/automation";
@@ -249,7 +255,7 @@ async function importJUnit(file: string, junit: string, opts: { cycle: string; e
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  const usage = "Usage: --report <playwright results.json> --cycle <QMetry cycle key> [--push-log <file>] [--environment <name>] [--build <name>] [--story <Jira key>] [--out <file>] [--allow-unmapped] [--allow-new-cases] [--dry-run]";
+  const usage = "Usage: --report <playwright results.json> --cycle <QMetry cycle key> [--push-log <file>] [--environment <name>] [--build <name>] [--story <Jira key>] [--out <file>] [--allow-unmapped] [--allow-new-cases] [--dry-run] [--publish-log <file>]";
   if (process.argv.slice(2).some((a) => a === "--help" || a === "-h")) {
     console.log(usage);
     process.exit(0);
@@ -269,6 +275,7 @@ async function main(): Promise<void> {
       "allow-unmapped": { type: "boolean", default: false },
       "allow-new-cases": { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
+      "publish-log": { type: "string" },
     },
   }));
   } catch (err) {
@@ -292,7 +299,20 @@ async function main(): Promise<void> {
     if (pl.testCycle?.key && pl.testCycle.key !== cycle) log(`warning: push log cycle is ${pl.testCycle.key}, importing into ${cycle}`);
   }
 
-  const report = JSON.parse(readFileSync(reportPath, "utf8")) as { suites?: PwSuite[] };
+  // A reviewed run is published once: the publish log keys each import on the report's content.
+  const reportText = readFileSync(reportPath, "utf8");
+  const reportSha256 = createHash("sha256").update(reportText).digest("hex");
+  const publishLogPath = values["publish-log"];
+  const publishLog: { imports: Record<string, unknown>[] } = publishLogPath && existsSync(publishLogPath)
+    ? JSON.parse(readFileSync(publishLogPath, "utf8"))
+    : { imports: [] };
+  const earlier = publishLog.imports.find((i) => i.reportSha256 === reportSha256);
+  if (earlier) {
+    console.log(JSON.stringify({ ok: false, reason: "This report was already published. Run the tests again for a new result to publish.", alreadyPublished: earlier }, null, 2));
+    process.exit(6);
+  }
+
+  const report = JSON.parse(reportText) as { suites?: PwSuite[] };
   const outcomes: Outcome[] = [];
   const unmapped: string[] = [];
   const unknownIds = new Set<string>();
@@ -338,7 +358,7 @@ async function main(): Promise<void> {
   log(`wrote ${values.out} (${perKey.size} QMetry test cases: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped)`);
 
   if (values["dry-run"]) {
-    console.log(JSON.stringify({ ok: true, dryRun: true, junitFile: values.out, ...summary }, null, 2));
+    console.log(JSON.stringify({ ok: true, dryRun: true, junitFile: values.out, reportSha256, ...summary }, null, 2));
     return;
   }
 
@@ -350,6 +370,14 @@ async function main(): Promise<void> {
   });
   const imported = (result.importStatus ?? "").toUpperCase() === "SUCCESS";
   const created = result.summary?.testCasesCreated ?? 0;
+  if (imported && publishLogPath) {
+    publishLog.imports.push({
+      reportSha256, report: reportPath, cycle, environment: values.environment ?? null, build: values.build ?? null,
+      results: counts, testCases: perKey.size, testCasesCreated: created, importedAt: new Date().toISOString(),
+    });
+    mkdirSync(dirname(publishLogPath), { recursive: true });
+    writeFileSync(publishLogPath, JSON.stringify(publishLog, null, 2) + "\n");
+  }
   console.log(JSON.stringify({ ok: imported && (created === 0 || values["allow-new-cases"]), ...summary, qmetry: result }, null, 2));
   if (!imported) process.exit(1);
   if (created > 0 && !values["allow-new-cases"]) {

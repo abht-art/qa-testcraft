@@ -9,7 +9,8 @@
     "doctor": "node scripts/qmetry-api.ts doctor",
     "typecheck": "tsc",
     "qmetry": "node scripts/qmetry-api.ts",
-    "qmetry:import-results": "node scripts/qmetry-import-results.ts"
+    "qmetry:import-results": "node scripts/qmetry-import-results.ts",
+    "test": "node --test scripts/draft.test.ts scripts/lint.test.ts scripts/push.test.ts scripts/run-monitor.test.ts scripts/evidence.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.18.0",

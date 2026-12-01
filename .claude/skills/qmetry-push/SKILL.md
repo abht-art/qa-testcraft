@@ -28,8 +28,8 @@ Every QMetry call goes through `scripts/qmetry-endpoints.ts`: one typed function
 | `meta [--project <KEY>]` | No | Priorities, test case, cycle, and plan statuses, label count |
 | `folders [--project <KEY>] [--type testcase\|testcycle\|testplan]` | No | Folder IDs and paths |
 | `plans [--project <KEY>]` | No | Test plan keys and summaries |
-| `search-testcases [--text <words>] [--label <name>] [--issue-id <id>] [--folder-id <id>] [--limit 50]` | No | Existing test cases, for duplicate and regression checks |
-| `testcase --key <PROJ-TC-3> [--version <n>]` | No | One test case with its steps |
+| `search-testcases [--text <words> ...] [--label <name>] [--issue-id <id>] [--folder-id <id>] [--limit 50]` | No | Existing test cases, for duplicate and regression checks |
+| `testcase --key <PROJ-TC-3>[,<PROJ-TC-7>,...] [--version <n>]` | No | Test cases with their steps; several keys are fetched in parallel |
 | `validate --ticket <KEY-123>` | No | Both CSVs against the test-case-design standard, no API calls. Exit 3 lists `problems` |
 | `push ...` without `--confirm` | No | Dry run: every pre-push check plus the plan of what would be created |
 | `push ... --confirm` | **Yes** | The push. `--allow-existing` only when the user confirms adding to cases QMetry already links to the ticket |
@@ -46,11 +46,12 @@ Output is JSON on stdout, progress lines on stderr. Exit codes: 0 success, 1 fai
 
 | Thing | Name |
 |---|---|
-| Subfolder | `--name`, which defaults to the ticket key (`PROJ-123`) unless the user asks for another name |
+| Subfolder | `--name`, which defaults to the ticket key and the Jira ticket title (`PROJ-123 Export orders to CSV`) unless the user asks for another name. It always starts with the ticket key: a name without it gets the key put in front, because the folder is how any push of the ticket is found (2a) |
 | Test case summary | `<ID> <Name>` from the CSV, trimmed to 255 characters |
 | Test cycle summary | Same as the subfolder |
+| Test cycle folder | `<main folder path>/<subfolder>` in the test cycle folder tree, mirroring the test cases. Main folders missing from that tree are created; an existing one is reused |
 
-A name must not contain `/` or `\`.
+The push replaces `/` and `\` in `--name` with `-`, collapses repeated spaces, and keeps the name within 255 characters, so a Jira title can be passed as is. The dry run shows the final name. `create-folder` refuses a name with `/` or `\`.
 
 ## Field mapping
 
@@ -70,16 +71,25 @@ One QMetry test case per CSV row, created in a single call with its steps.
 | Steps, Step Test Data, Step Expected Results | `steps[].stepDetails`, `.testData`, `.expectedResult` | Split on the numbered lines; line N of each cell makes step N. `None` test data is left out |
 | Coverage | Requirement link | The **numeric** Jira issue ID (`--issue-id`), from `getJiraIssue`. The Jira issue type must be enabled as a requirement in QMetry settings |
 
-The reviewer has no QMetry field. It is recorded in the push log and in the test cycle description.
+The reviewer has no QMetry field. It is recorded in the push log and in the test cycle description, `Test cases for <ticket-id>. Reviewed by <name>.`, which is also how the weekly `metrics` command finds the cycles a push made.
+
+Each push also adds one comment to its test cycle, the test matrix comment:
+
+```
+Test matrix for <ticket-id>: drafted <start> to <end>, <d> minutes of drafting[ in <r> runs], pushed <time>, <n> scenarios. Reviewed by <name> from <start> to <end>, <m> minutes[ in <k> rounds][, <a> active minutes] (measured|reported). Matrix creation time: <d + m> minutes (drafting <d> + review <m>).
+```
+
+`no draft times (...)` replaces the draft part when there are none, `No review times.` the review sentence, and `Matrix creation time: not known (...)` the total when either is missing. A review whose times the reviewer gave at push time is `(reported)`, and one with only an estimate has no `from ... to ...`. The review sentences come after the first, so comments written before them still parse. `metrics` reads the times back from it, so change `matrixComment` and `parseMatrixComment` together. Both come from the ticket's timeline, `docs/test-cases/<ticket-id>-timeline.json` (`scripts/review.ts`): the draft times from its `drafts`, which the run monitor adds when a test-craft run that wrote the ticket's CSVs ends (`drafted <start> to <end>` is the earliest start, its ticket brief's when it had one, to the latest end; `<d>` adds up each run's own length, its ticket brief's reading time plus the test-craft agent's, so neither the questions between them nor the time between a draft and a re-draft counts. Comments from before `<d>` was written have no minutes, and `metrics` reads their drafting time as end minus start), and the review times from its `rounds`, which `review-start` and `review-done` write (`/qa-review`). A ticket drafted before the timeline recorded drafting runs falls back to the test-craft run reports on the pushing machine (`docs/run-reports/*/run.json`). QMetry's own audit history for a cycle can't be written or read through the Open API, which is why a comment carries them.
 
 ## Before the push
 
-Every one of these must pass. The dry run (`push` without `--confirm`) runs checks 1 to 7 itself and prints `problems` if any fail, with exit code 3.
+Every one of these must pass. The dry run (`push` without `--confirm`) runs checks 0 to 7 itself and prints `problems` if any fail, with exit code 3.
 
-1. **CSV is valid.** Both files pass `validate`: the header matches `test-case-design`, every field follows the standard, the three step cells have matching numbered lines, no expected result is `None`, Covers and Covered By agree, and no case holds a real host or credential.
+0. **Review recorded.** The CSVs are unlocked (`review-start` ran) and the review is marked done, with the test case CSV unchanged since (its SHA-256 is in the timeline). A review started but never marked done needs `--review-ended <time>` from the reviewer; CSVs with no review rounds at all (drafted before the review gate) need `--review-minutes <n>`. The push then ends the open round at that time, as `reported`.
+1. **CSV is valid.** Both files pass `validate`: the header matches `test-case-design`, the files parse strictly (no stray quotes), every field follows the standard, the three step cells have matching numbered lines, no expected result is `None` or vague, Covers and Covered By agree in both directions, every requirement is covered or marked `GAP`, at least one case is High, no two cases or preconditions are the same, API cases state method, path and status code, and no case holds a real host (with or without `https://`) or a written-out credential.
 2. **Coverage matches the ticket.**
-2a. **QMetry has no cases linked to the ticket yet.** The push log only guards the machine it is on, so the dry run also asks QMetry. Existing linked cases stop the push unless `--allow-existing` is passed on the user's say-so.
-3. **Not already pushed.** A log with `"state": "complete"` stops the push. `"in_progress"` resumes it. `"rolled_back"` stops until the user decides.
+2a. **QMetry has nothing for the ticket yet.** The push log only guards the machine it is on, so the dry run also asks QMetry, three ways: cases linked to the ticket, a test case folder anywhere in the project whose name starts with the ticket key, and cases carrying the ticket's label. The folder and the label are created before any linking, so they also catch a push that stopped before it linked its cases, from any machine. Any of them stops the push unless `--allow-existing` is passed on the user's say-so.
+3. **Not already pushed.** A log with `"state": "complete"` stops the push. `"in_progress"` resumes it. `"rolled_back"` stops until the user decides; pushing again then needs `--after-rollback` (see Rollback).
 4. **Priorities and status exist** in the QMetry project, after any `--priority-map`.
 5. **Main folder exists**, matched by path or name, or given by ID. If several match, the dry run lists them; ask the user.
 6. **Subfolder is free.** A folder with the subfolder name under the main folder that this push did not create stops the push.
@@ -88,22 +98,26 @@ Every one of these must pass. The dry run (`push` without `--confirm`) runs chec
 
 ## What `push --confirm` does
 
+**Two pushes at once.** Two people pushing the same ticket at the same moment both pass check 2a. So right after creating its subfolder, a push looks again for any other folder of the ticket. If it finds one, it deletes its own still-empty subfolder, marks its log `rolled_back` with the reason, and stops with nothing created. Check QMetry, then push again with `--after-rollback` only if it is still needed.
+
 The script writes the push log after every successful create, and marks a `pending` entry just before each create so an interrupted call can be matched on resume instead of duplicated.
 
 1. Create the subfolder under the main folder.
 2. Create any missing labels.
 3. Create each test case, in CSV order, with its steps, folder, priority, status, and labels in one call.
 4. Link all test cases to the Jira issue in one call (`POST /requirements/{issueId}/testcases/link`).
-5. Create the test cycle with all test cases linked in the same call, then confirm the cycle holds every case and link any that are missing.
-6. Link the test cycle to the Jira issue.
-7. Create the test plan if `--new-plan`, then add the cycle to the plan.
-8. Verify: the subfolder holds exactly the logged cases, each case has the CSV's step count, the cycle holds every case, and every case is linked to the issue. Only then is the log marked `complete`.
+5. Create the test cycle folder: any missing main folders in the test cycle tree, then the ticket's subfolder. A resume adopts a subfolder an interrupted create made only if it holds no cycle.
+6. Create the test cycle in that folder with all test cases linked in the same call, then confirm the cycle holds every case and link any that are missing.
+7. Link the test cycle to the Jira issue.
+8. Add the test matrix comment to the cycle, unless a resume finds it there already.
+9. Create the test plan if `--new-plan`, then add the cycle to the plan.
+10. Verify: the subfolder holds exactly the logged cases, each case has the CSV's step count, the cycle holds every case and sits in its folder, and every case is linked to the issue. Only then is the log marked `complete`.
 
 About 33 calls for 16 cases with labels, most of them the test case creates.
 
 ## Push log
 
-`docs/test-cases/<ticket-id>-qmetry-push.json`, ticket ID lowercased. Fields: `ticket`, `issueId`, `projectKey`, `projectId`, `csvFile`, `csvSha256`, `reviewer`, `pushedBy` (the operating system user who ran the push), `name`, `startedAt`, `completedAt`, `state`, `mainFolder`, `subfolder`, `mapping` (priority map, case status, labels on or off, AI-generated flag), `labels` (with `created` true for labels this push made), `testCases` (CSV ID to QMetry `id`, `key`, `versionNo`), `requirementLinked`, `testCycle`, `testPlan` (with `created`), `planRequest`, `planLinked`, `pending`, `failures`, `verification`, and `rollback` once one has run. It never holds the token.
+`docs/test-cases/<ticket-id>-qmetry-push.json`, ticket ID lowercased. Fields: `ticket`, `issueId`, `projectKey`, `projectId`, `csvFile`, `csvSha256`, `reviewer`, `pushedBy` (the operating system user who ran the push), `name`, `startedAt`, `completedAt`, `state`, `mainFolder`, `subfolder`, `mapping` (priority map, case status, labels on or off, AI-generated flag), `labels` (with `created` true for labels this push made), `testCases` (CSV ID to QMetry `id`, `key`, `versionNo`), `requirementLinked`, `testCycle`, `testPlan` (with `created`), `planRequest`, `planLinked`, `pending`, `failures`, `verification`, `draft` (draft start, end and number of test-craft runs, or null), `cycleFolder` (id, path, and whether this push created it), `matrixComment` (true once the comment is on the cycle), `review` (reviewers, rounds, start, end, minutes, active minutes, measured or reported, or null); the last four are absent from older logs, and `rollback` once one has run. It never holds the token.
 
 **Never delete a push log.** It is what stops a ticket being pushed twice, what a resume and a rollback read, and what holds the QMetry IDs a rollback needs. To undo a push, roll it back, which leaves the log with `"state": "rolled_back"`. If a log is deleted anyway, resuming and rolling that push back are no longer possible.
 
@@ -114,6 +128,7 @@ If a push stops, the script records the failure and exits with 1. Re-run the **s
 - The CSV's SHA-256 must match the log, or the script stops: the reviewed content changed mid-push, and the user decides.
 - The reviewer, names, folder, mapping, and plan choice come from the log, not the new arguments.
 - Everything the log records as done is skipped. A `pending` create is looked up by name first and only recreated if it isn't there.
+- A subfolder found by name is adopted only if it holds no test cases. A folder holding cases this push did not create may belong to another push of the ticket, so the resume stops instead of adding to it.
 
 Never loop on a failing push. If a resume fails on the same step, report the error from `failures` and stop.
 
@@ -121,10 +136,10 @@ Never loop on a failing push. If a resume fails on the same step, report the err
 
 QMetry can delete what a push created. Use it only when the user explicitly asks to undo a push.
 
-1. Run `rollback --ticket <KEY-123>` without `--confirm` and show the user exactly what will be deleted: the test plan if this push created it (or only the plan link if the plan already existed), the test cycle, every test case, and the subfolder.
+1. Run `rollback --ticket <KEY-123>` without `--confirm` and show the user exactly what will be deleted: the test plan if this push created it (or only the plan link if the plan already existed), the test cycle, the ticket's test cycle folder, every test case, and the subfolder. Main folders in the test cycle tree stay, since other tickets' cycles use them.
 2. Wait for an explicit yes, then run it with `--confirm`.
 3. Labels are never deleted, since other test cases may use them. Test case execution results in the cycle are lost with the cycle, so warn the user if the cycle has been executed.
-4. The log is kept with `"state": "rolled_back"` and a `rollback` record. A new push for the ticket needs that log moved or deleted first, which is the user's call.
+4. The log is kept with `"state": "rolled_back"` and a `rollback` record. Pushing the ticket again is the user's call: `push ... --after-rollback` renames the old log to `<ticket-id>-qmetry-push.rolled-back-<time>.json` (never deletes it) and starts a new one, whose `previousPushes` lists the archived files.
 
 ## Report back
 
@@ -133,6 +148,7 @@ QMetry can delete what a push created. Use it only when the user explicitly asks
 - Test cycle key and how many cases it holds
 - Test plan key and whether it was created or already existed, or that no plan was used
 - Labels created
+- The review time and the matrix creation time (drafting plus review), from the dry run's `review` block
 - The verification result, and anything in `failures`
 - The push log path
 
@@ -144,6 +160,8 @@ Confirmed on a live push of 16 cases with 55 steps, which took about 44 seconds 
 - Bulk linking test cases to a requirement (`POST /requirements/{issueId}/testcases/link` with `testcases: [{id, versionNo}]`) links every case.
 - Creating a test cycle with `testCasesToLink` puts every case in the cycle.
 - Step counts from `teststeps/search` match what was sent.
+
+Covered by `npm test` (`scripts/push.test.ts`, an in-process mock of the Open API): a push that stopped before linking blocks a second push from another machine, two pushes at the same time (one backs off, nothing created), the ticket key added to a name without it, a re-push after rollback archiving the old log, and a resume refusing a folder holding someone else's cases.
 
 Exercised on 2026-09-24 against a mock server built from the Open API specification, not against live QMetry: dry run, a push interrupted at the fifth test case and resumed with no duplicates (43 cases, 72 steps), verify, the already-linked check and `--allow-existing`, `search-testcases`, `testcase`, and `rollback --confirm` for both a created plan (deleted) and an existing plan (cycle unlinked, plan kept).
 
