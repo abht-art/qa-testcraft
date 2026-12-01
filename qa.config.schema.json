@@ -112,6 +112,241 @@
           "description": "Coverage tier used when /test-craft is run without one."
         }
       }
+    },
+    "api": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "API test automation (api-automation/). Optional. String values may use {{env.NAME}}, read from .env at run time, so hosts and secrets never go in this file.",
+      "required": [
+        "layers"
+      ],
+      "properties": {
+        "writeEnvs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "ENV names where tests may create or change data, e.g. [\"dev\"]. Never production. Empty means write tests are skipped everywhere."
+        },
+        "layers": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Named API layers (base URL + headers), e.g. a public gateway and an internal service. Tests pick one by name.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "baseUrl"
+            ],
+            "properties": {
+              "baseUrl": {
+                "type": "string",
+                "description": "Usually {{env.NAME}}, e.g. {{env.API_BASE_URL}}."
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Headers every call to this layer sends. Secrets as {{env.NAME}}."
+              },
+              "auth": {
+                "type": "string",
+                "enum": [
+                  "session",
+                  "none"
+                ],
+                "default": "session",
+                "description": "session: calls carry the login session; none: headers only."
+              }
+            }
+          }
+        },
+        "login": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "session"
+          ],
+          "description": "How a test user logs in. Required when any layer uses auth \"session\".",
+          "properties": {
+            "layer": {
+              "type": "string",
+              "description": "Layer the login call goes to. Defaults to the first layer."
+            },
+            "method": {
+              "type": "string",
+              "default": "POST"
+            },
+            "path": {
+              "type": "string",
+              "description": "e.g. /api/v1/login"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "body": {
+              "type": "object",
+              "description": "Request body. {{user.id}} and {{user.password}} are replaced with the user's credentials. A value that is exactly \"{{env.NAME|number}}\" or \"{{env.NAME|boolean}}\" is sent as that type."
+            },
+            "session": {
+              "type": "object",
+              "description": "Where the session comes back: { \"type\": \"cookie\", \"name\": \"<cookie name>\" } or { \"type\": \"bearer\", \"tokenPath\": \"data.token\" }.",
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "cookie",
+                    "bearer"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "tokenPath": {
+                  "type": "string"
+                }
+              }
+            },
+            "userIdPath": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Dot path to the user's id in the login response body, or null."
+            }
+          }
+        },
+        "users": {
+          "type": "object",
+          "description": "Test users by name. \"default\" is required with login. Values as {{env.NAME}}; passwords must be.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "password"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "password": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "db": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "host",
+            "user",
+            "password",
+            "database"
+          ],
+          "description": "PostgreSQL database the tests read (SELECT) and seed (approved INSERT and UPDATE only). Values as {{env.NAME}}; the password must be. A ticket's feature.json \"database\" overrides the database.",
+          "properties": {
+            "host": {
+              "type": "string",
+              "description": "Usually {{env.DB_HOST}}."
+            },
+            "port": {
+              "type": "string",
+              "default": "5432",
+              "description": "Usually {{env.DB_PORT}}."
+            },
+            "user": {
+              "type": "string",
+              "description": "Usually {{env.DB_USER}}. Best an account with SELECT, INSERT and UPDATE rights only."
+            },
+            "password": {
+              "type": "string",
+              "description": "Must be {{env.NAME}}, e.g. {{env.DB_PASSWORD}}."
+            },
+            "database": {
+              "type": "string",
+              "description": "Default database, usually {{env.DB_NAME}}."
+            },
+            "schema": {
+              "type": "string",
+              "default": "public",
+              "description": "Schema the seeds and queries use, usually {{env.DB_SCHEMA}}."
+            },
+            "ssl": {
+              "type": "string",
+              "enum": [
+                "require",
+                "verify",
+                "off"
+              ],
+              "default": "require",
+              "description": "require: encrypted, certificate not checked; verify: checked against sslCa; off: no encryption."
+            },
+            "sslCa": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Path of the CA bundle when ssl is verify, usually {{env.DB_SSL_CA}}."
+            }
+          }
+        },
+        "envelope": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Field names of the response envelope, when they differ from the defaults.",
+          "properties": {
+            "status": {
+              "type": "string",
+              "default": "status"
+            },
+            "success": {
+              "type": "string",
+              "default": "success"
+            },
+            "error": {
+              "type": "string",
+              "default": "error"
+            },
+            "errorCode": {
+              "type": "string",
+              "default": "error_code"
+            },
+            "message": {
+              "type": "string",
+              "default": "message"
+            },
+            "data": {
+              "type": "string",
+              "default": "data"
+            },
+            "details": {
+              "type": "string",
+              "default": "details"
+            }
+          }
+        }
+      }
     }
   }
 }

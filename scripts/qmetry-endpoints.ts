@@ -193,21 +193,79 @@ export interface Created {
   key: string;
 }
 
+/** A case linked to a test cycle (POST /testcycles/{id}/testcases/search). */
+export interface CycleCase {
+  id: string;
+  key?: string;
+  testCycleTestCaseMapId?: number;
+  testCaseExecutionId?: number | string;
+}
+
+/** One execution of a case in a cycle. Automated imports add their own, next to the manual one. */
+export interface CaseExecution {
+  testCaseExecutionId: number | string;
+  isAutomated?: boolean;
+  executionResult?: { name: string } | null;
+  executed?: { executedOn?: string } | null;
+}
+
+export interface StepExecution {
+  testStepExecutionId: number;
+  testStepSeqNo: number;
+  executionResult?: { name: string } | null;
+}
+
+/** A signed upload form from an attachments/url endpoint: POST `params` and the file to `endpoint_url`. */
+export interface UploadForm {
+  endpoint_url: string;
+  params: Record<string, string>;
+}
+
 // ---------------------------------------------------------------------------
 // Paging
 
 /** Pages through a search endpoint until it runs out. */
-export async function pageAll<T>(client: Client, path: string, body: unknown): Promise<T[]> {
+export async function pageAll<T>(client: Client, path: string, body: unknown, params: Params = {}): Promise<T[]> {
   const out: T[] = [];
   for (let page = 0; ; page++) {
     // A server that ignored startAt would otherwise return the same page forever.
     if (page >= PAGE_LIMIT) throw new ApiError(`${path} returned more than ${PAGE_LIMIT * PAGE} rows; paging looks broken`, 0);
-    const resp = await client.request<Page<T>>("POST", path, { startAt: page * PAGE, maxResults: PAGE }, body);
+    const resp = await client.request<Page<T>>("POST", path, { ...params, startAt: page * PAGE, maxResults: PAGE }, body);
     const data = resp.data ?? [];
     out.push(...data);
     if (data.length < PAGE || out.length >= (resp.total ?? 0)) break;
   }
   return out;
+}
+
+/** Pages through a GET list that takes startAt and maxResults as query parameters. */
+async function pageAllGet<T>(client: Client, path: string, unwrap: (resp: any) => Page<T> = (r) => r): Promise<T[]> {
+  const out: T[] = [];
+  for (let page = 0; ; page++) {
+    if (page >= PAGE_LIMIT) throw new ApiError(`${path} returned more than ${PAGE_LIMIT * PAGE} rows; paging looks broken`, 0);
+    const resp = unwrap(await client.request<unknown>("GET", path, { startAt: page * PAGE, maxResults: PAGE }));
+    const data = resp.data ?? [];
+    out.push(...data);
+    if (data.length < PAGE || out.length >= (resp.total ?? 0)) break;
+  }
+  return out;
+}
+
+/**
+ * Posts a file to a signed upload form. The form points at QMetry's file store, not the Open API, so it
+ * needs no apiKey; the signature in `params` authorizes this one file. Like every write, it is not retried.
+ */
+export async function uploadToForm(form: UploadForm, fileName: string, body: Uint8Array, contentType: string): Promise<void> {
+  const data = new FormData();
+  for (const [k, v] of Object.entries(form.params)) data.append(k, v);
+  data.append("file", new Blob([new Uint8Array(body)], { type: contentType }), fileName);
+  let resp: Response;
+  try {
+    resp = await fetch(form.endpoint_url, { method: "POST", body: data, signal: AbortSignal.timeout(120_000) });
+  } catch (err) {
+    throw new ApiError(`upload of ${fileName} failed: ${(err as Error).message}`, 0);
+  }
+  if (!resp.ok) throw new ApiError(`upload of ${fileName} returned HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`, resp.status);
 }
 
 /** Some list endpoints return a bare array, others `{ data: [...] }`. */
@@ -260,17 +318,23 @@ export function endpoints(client: Client) {
     },
 
     testCases: {
-      /** POST /testcases/search: one page. */
-      search: (filter: TestCaseFilter, startAt = 0, maxResults = PAGE) =>
-        req<Page<TestCaseSummary>>("POST", "/testcases/search", { startAt, maxResults }, { filter }),
+      /** POST /testcases/search: one page. The response leaves out summary, folder and status unless `fields` names them. */
+      search: (filter: TestCaseFilter, startAt = 0, maxResults = PAGE, fields?: string) =>
+        req<Page<TestCaseSummary>>("POST", "/testcases/search", { startAt, maxResults, ...(fields ? { fields } : {}) }, { filter }),
       /** POST /testcases/search: every page. */
       searchAll: (filter: TestCaseFilter) => pageAll<TestCaseSummary>(client, "/testcases/search", { filter }),
       /** POST /testcases: creates a case with its steps in one call. */
       create: (body: CreateTestCase) =>
         req<Created & { versionNo?: number; warningMessage?: string[] }>("POST", "/testcases", undefined, body),
-      /** GET /testcases/{idOrKey}/versions/{no} */
-      getVersion: (idOrKey: string, versionNo: number) =>
-        req<Record<string, unknown>>("GET", `/testcases/${enc(idOrKey)}/versions/${versionNo}`),
+      /**
+       * GET /testcases/{idOrKey}/versions/{no}. The case comes wrapped in `data`, and description,
+       * precondition and labels are left out unless `fields` names them.
+       */
+      getVersion: async (idOrKey: string, versionNo: number) => {
+        const resp = await req<{ data?: Record<string, unknown> } & Record<string, unknown>>("GET", `/testcases/${enc(idOrKey)}/versions/${versionNo}`,
+          { fields: "key,summary,description,precondition,status,priority,folder,labels" });
+        return resp.data ?? resp;
+      },
       /** POST /testcases/{id}/versions/{no}/teststeps/search: every step. */
       steps: (id: string, versionNo: number) =>
         pageAll<TestStep>(client, `/testcases/${enc(id)}/versions/${versionNo}/teststeps/search`, {}),
@@ -285,14 +349,29 @@ export function endpoints(client: Client) {
     },
 
     testCycles: {
-      /** POST /testcycles/search: every page. */
-      searchAll: (filter: { projectId: number; summary?: string; key?: string }) =>
-        pageAll<Created & { summary: string }>(client, "/testcycles/search", { filter }),
+      /**
+       * POST /testcycles/search: every page. `description` matches by "like"; `createdOn` is
+       * "dd/MMM/yyyy,dd/MMM/yyyy". The response leaves out the description unless `fields` names it.
+       */
+      searchAll: (filter: { projectId: number; summary?: string; key?: string; description?: string; createdOn?: string; folderId?: number }, fields?: string) =>
+        pageAll<Created & { summary: string; description?: string | null }>(client, "/testcycles/search", { filter }, fields ? { fields } : {}),
       /** POST /testcycles (CreateTestCycleRequest), linking cases in the same call. */
       create: (body: { projectId: number; summary: string; description?: string; folderId?: number; testCasesToLink?: { testCases: CaseRef[] } }) =>
         req<Created>("POST", "/testcycles", undefined, body),
       /** POST /testcycles/{id}/testcases/search: every linked case. */
-      testCases: (cycleId: string) => pageAll<{ id: string; key?: string }>(client, `/testcycles/${enc(cycleId)}/testcases/search`, { filter: {} }),
+      testCases: (cycleId: string) => pageAll<CycleCase>(client, `/testcycles/${enc(cycleId)}/testcases/search`, { filter: {} }),
+      /** GET /testcycles/{id}/testcases/{testCycleTestCaseMapId}/executions: every execution of one linked case. */
+      executions: (cycleId: string, mapId: number) =>
+        pageAllGet<CaseExecution>(client, `/testcycles/${enc(cycleId)}/testcases/${mapId}/executions`, (r) => r.executions ?? {}),
+      /** GET /testcycles/{id}/testcase-executions/{testCaseExecutionId}/teststeps: the step executions, in step order. */
+      stepExecutions: (cycleId: string, testCaseExecutionId: number | string) =>
+        pageAllGet<StepExecution>(client, `/testcycles/${enc(cycleId)}/testcase-executions/${testCaseExecutionId}/teststeps`),
+      /** GET /testcycles/{id}/testcase-executions/attachments/url: a signed form for one file on a test case execution. */
+      caseExecutionUploadForm: (cycleId: string, projectId: number, testcaseExecutionId: number | string, fileName: string) =>
+        req<UploadForm>("GET", `/testcycles/${enc(cycleId)}/testcase-executions/attachments/url`, { projectId, fileName, testcaseExecutionId }),
+      /** GET /testcycles/{id}/teststep-executions/attachments/url: a signed form for one file on a test step execution. */
+      stepExecutionUploadForm: (cycleId: string, projectId: number, testStepExecutionId: number, fileName: string) =>
+        req<UploadForm>("GET", `/testcycles/${enc(cycleId)}/teststep-executions/attachments/url`, { projectId, fileName, testStepExecutionId }),
       /** POST /testcycles/{id}/testcases (LinkTestCaseRequest) */
       linkTestCases: (cycleId: string, testCases: CaseRef[]) =>
         req<unknown>("POST", `/testcycles/${enc(cycleId)}/testcases`, undefined, { testCases }),
@@ -301,6 +380,20 @@ export function endpoints(client: Client) {
         req<unknown>("POST", `/testcycles/${enc(cycleId)}/requirements/link`, undefined, { requirementIds }),
       /** DELETE /testcycles/{id} */
       delete: (cycleId: string) => req<unknown>("DELETE", `/testcycles/${enc(cycleId)}`),
+      /** GET /testcycles/{id}/comments: every page. */
+      comments: async (cycleId: string) => {
+        const out: { id: number; comment: string }[] = [];
+        for (let startAt = 0; startAt < PAGE_LIMIT * PAGE; startAt += PAGE) {
+          const resp = await req<Page<{ id: number; comment: string }>>("GET", `/testcycles/${enc(cycleId)}/comments`, { startAt, maxResults: PAGE });
+          const data = resp.data ?? [];
+          out.push(...data);
+          if (data.length < PAGE || out.length >= (resp.total ?? 0)) break;
+        }
+        return out;
+      },
+      /** POST /testcycles/{id}/comments (TestCycleCommentsRequest) */
+      addComment: (cycleId: string, comment: string) =>
+        req<unknown>("POST", `/testcycles/${enc(cycleId)}/comments`, undefined, { comments: [comment] }),
     },
 
     testPlans: {

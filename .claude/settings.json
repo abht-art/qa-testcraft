@@ -15,13 +15,26 @@
       "Bash(node scripts/qmetry-api.ts testcase *)",
       "Bash(node scripts/qmetry-api.ts validate *)",
       "Bash(node scripts/qmetry-api.ts verify *)",
-      "Bash(npm run typecheck)"
+      "Bash(node scripts/qmetry-api.ts review-status *)",
+      "Bash(npm run typecheck)",
+      "Bash(npm test)",
+      "Bash(node scripts/run-monitor.ts mark *)",
+      "Bash(node scripts/run-monitor.ts report *)",
+      "Read(./docs/run-reports/**)",
+      "Edit(./docs/run-reports/*/report.md)",
+      "Bash(node scripts/qmetry-api.ts metrics)",
+      "Bash(node scripts/qmetry-api.ts metrics *)"
     ],
     "ask": [
       "Bash(node scripts/qmetry-api.ts push *)",
       "Bash(node scripts/qmetry-api.ts rollback *)",
       "Bash(node scripts/qmetry-api.ts create-folder *)",
-      "Bash(npm run qmetry *)"
+      "Bash(node scripts/qmetry-api.ts attach-evidence *)",
+      "Bash(node scripts/qmetry-api.ts review-start *)",
+      "Bash(node scripts/qmetry-api.ts review-done *)",
+      "Bash(npm run qmetry *)",
+      "Bash(node scripts/qmetry-import-results.ts *)",
+      "Bash(npm run qmetry:import-results *)"
     ],
     "deny": [
       "Read(./.env)",
@@ -36,13 +49,40 @@
       "Bash(grep * .env*)",
       "Bash(source .env*)",
       "Edit(./docs/test-cases/*-qmetry-push.json)",
-      "Write(./docs/test-cases/*-qmetry-push.json)",
+      "Edit(./docs/test-cases/*-timeline.json)",
+      "Write(./docs/test-cases/*-timeline.json)",
       "Read(./node_modules/**)",
       "Read(./package-lock.json)",
       "Read(./**/.DS_Store)",
       "Read(./docs/audit/**)",
       "Edit(./docs/audit/**)",
-      "Write(./docs/audit/**)"
+      "Edit(./docs/test-cases/*-qmetry-push.*.json)"
+    ]
+  },
+  "hooks": {
+    "SubagentStart": [
+      {
+        "matcher": "^(test-craft|ticket-brief)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/run-monitor.ts\" hook test-craft ticket-brief",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^(test-craft|ticket-brief)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/run-monitor.ts\" hook test-craft ticket-brief",
+            "timeout": 30
+          }
+        ]
+      }
     ]
   }
 }

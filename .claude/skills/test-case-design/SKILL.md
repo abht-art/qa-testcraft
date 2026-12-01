@@ -1,185 +1,134 @@
 ---
 name: test-case-design
-description: The team test case design standard, how a test case is actually built. Load this whenever drafting, reviewing, or reformatting test cases. Covers the Requirement Traceability Matrix structure, the formal test design techniques to apply, coverage tiers, category prefixes, required fields, and verification rules. The test-craft agent loads this at the start of every run.
+description: The team test case design standard, how a test case is actually built. Load this whenever drafting, reviewing, or reformatting test cases. Covers the Requirement Traceability Matrix structure, the formal test design techniques to apply, coverage tiers, category prefixes, required fields, and verification rules. The test-craft agent reads it when it starts drafting.
 ---
 
 # Test Case Design Standard
 
-The single source of truth for how test cases are built. Everything about *what a test case must contain and how to derive it* lives here. The `test-craft` agent supplies the workflow phases and loads this for the detail.
+What a test case must contain and how to derive it. The `test-craft` agent supplies the workflow; `node scripts/qmetry-api.ts write-draft` turns its draft into the CSVs and `validate` checks every rule that can be checked by machine.
 
 ## Coverage tiers
 
-Scope how deep to go. Default to Critical and state that you did.
+Default to Critical and say so.
 
-| Tier | What it covers | Typical size |
-|---|---|---|
-| Smoke | The golden path only, enough to prove the feature works at all | 1 to 3 cases |
-| Critical | Golden path, main error paths, key boundaries, permission rules, roughly 80% of real risk | Most tickets land here |
-| Full | Every equivalence class, every boundary, every rule combination, all applicable non-functional checks | Regression-suite depth |
-
-## Output files
-
-Two CSV files. The test case file is shaped around QMetry, so every column maps directly to a QMetry field (see "QMetry mapping" below) and nothing has to be reinterpreted when the cases are pushed with `/qmetry-push`. Markdown is not the deliverable.
-
-| File | Contents |
+| Tier | Covers |
 |---|---|
-| `<ticket-id>-test-cases.csv` | The test cases, one row per test case with its steps as numbered lines, ready to create in QMetry |
-| `<ticket-id>-rtm.csv` | The Requirement Traceability Matrix |
-
-**Write both files only after verification is complete**, never earlier. The RTM's "Covered By" column can't be filled in until the cases exist and coverage has been checked, so building it in memory first and writing once at the end is the only order that produces a correct file.
-
-The overview, automation candidates, gaps flagged, and audit trail are reported back to the user in the response, not written into the CSVs, since junk rows break a tool import.
-
-## CSV formatting rules
-
-Both files must be valid CSV, because a malformed file fails an import silently or corrupts rows.
-
-Satisfy these rules by generating the file, not by hand-typing it: hold the rows as structured data and write them out with a real CSV writer (Python's `csv` module, or equivalent), so quoting and escaping happen by construction. A hand-composed quoted line is the most common way this file breaks, and the mistake usually isn't caught until the file is re-parsed afterward.
-
-- First line is the exact header row given below, nothing above it, no title line, no blank line.
-- Wrap a field in double quotes whenever it contains a comma, a double quote, or a line break.
-- Escape a double quote inside a field by doubling it (`""`).
-- Test case file: **one row per test case**, every column filled on that row (Owner aside). The steps go into three cells, `Steps`, `Step Test Data`, and `Step Expected Results`, as numbered lines (see "Step cells" below). RTM file: one row per requirement.
-- Multi-line text inside a cell (Objective, Precondition, and the three step cells) stays in one quoted cell, one line per item.
-- No blank rows, no trailing separator, no summary row at the bottom.
-- UTF-8 encoding.
-
-The field most often got wrong is `Covers`, because a case covering more than one requirement holds a comma. It must be quoted:
-
-```
-TC-POS-01,User logs in with valid credentials,...,"R1, R3",Equivalence Partitioning,UI,1,...
-```
-
-Single values need no quotes (`R1`), multiple values do (`"R1, R3"`).
+| Smoke | The golden path only, plus the baseline's Smoke checks on a web frontend ticket |
+| Critical | Golden path, main error paths, key boundaries, permission rules: roughly 80% of real risk |
+| Full | Every equivalence class, boundary and rule combination, and every applicable non-functional check |
 
 ## Requirement Traceability Matrix
 
-Every distinct requirement or Acceptance Criteria point from the ticket, PRD section, and Tech Spec gets its own row. Written to `<ticket-id>-rtm.csv` with this exact header:
+Every distinct requirement in the ticket, PRD section and Tech Spec is one row: `R1`, `R2`, ... in the order met.
 
-```
-Requirement ID,Requirement,Type,Source,Covered By
-```
-
-- **Requirement ID**: `R1`, `R2`, `R3`, in the order encountered.
-- **Requirement**: one line describing what it states.
-- **Type**: Functional, Non-functional (performance, security, accessibility), or Technical (data model, integration contract).
-- **Source**: where it came from, so a reviewer can trace it back (Ticket AC, PRD section name, Tech Spec section name, or Figma frame name).
-- **Covered By**: the test case IDs validating it, filled in at verification. Comma-separated inside quotes when there's more than one.
-
-A requirement is its own row if it describes a distinct behavior, rule, or condition, not just a restatement of another row. Don't split one requirement into several rows to inflate the count, and don't merge two distinct requirements into one row to save space.
+- **Requirement**: one line stating it. A row is a distinct behavior, rule or condition; never split one to inflate the count or merge two to save space.
+- **Type**: `Functional`, `Non-functional` (optionally with the kind: `Non-functional (security)`), or `Technical` (data model, integration contract).
+- **Source**: traceable: `Ticket AC 3`, the PRD or Tech Spec section, the Figma frame, `Confirmed by <name> before drafting` for behavior the user confirmed, `Team standard: web frontend baseline` for baseline rows.
+- **Covered By**: the case IDs that validate it, or `GAP` for a requirement deliberately left without a case and listed under Gaps Flagged.
 
 ## Test design techniques
 
-Cases are derived systematically, never improvised. Work out which techniques apply to each requirement, and name the technique that produced each case.
+Derive every case from a technique, never improvise one, and name the technique on the case.
 
-| Technique | Use when | What to derive |
+| Technique | Use when | Derive |
 |---|---|---|
-| Equivalence Partitioning | The requirement accepts a range or set of inputs | One case per valid class, one per invalid class, rather than many cases from the same class |
-| Boundary Value Analysis | Numeric ranges, limits, dates, or sizes | The boundary itself, one below it, one above it, on both ends |
-| Decision Table | Two or more conditions combine to determine the outcome | One case per meaningful condition combination, not just the obvious one |
-| State Transition | Something moves between statuses or stages | Each valid transition, plus attempts at the invalid ones |
-| Pairwise | Many parameters combine and full coverage would explode | Every pair of parameter values covered at least once, rather than every combination |
-| Error Guessing | Experience says a specific failure is likely here | Targeted cases for the failure modes a seasoned tester would expect |
+| Equivalence Partitioning | A range or set of inputs | One case per valid class and per invalid class |
+| Boundary Value Analysis | Numeric ranges, limits, dates, sizes | On, just below and just above each boundary, at both ends |
+| Decision Table | Two or more conditions decide the outcome | One case per meaningful combination, not just the obvious one |
+| State Transition | Statuses or stages | Each valid transition, plus attempts at invalid ones |
+| Pairwise | Many parameters would explode combinations | Every pair of values covered once |
+| Error Guessing | A failure experience says is likely | Targeted cases for it |
 
-If a requirement is simple enough that only one technique applies, use it and move on. Don't manufacture cases just to show technique breadth.
+**Every listed outcome gets a case.** Each error code, message, status or rule the sources name is checked by at least one case. When several share a flow (field-level validation codes), one case may check several, one step each, but none is left unnamed.
+
+**Nested data** (lists inside lists): none, one and several items at every level, plus a stated maximum, and the whole record empty where the sources say empty lists are hidden.
+
+There is no target number of cases: a criterion with seven distinct scenarios gets seven cases. Two cases are one when they differ only in bookkeeping, not in what they check.
 
 ## Category prefixes
 
-Every test case ID is `TC-<PREFIX>-<sequence>`, sequence starting at 01 per prefix, per ticket.
+IDs are `TC-<PREFIX>-<nn>`, numbered by the script. Use a prefix when its trigger is met, and don't skip one that is.
 
-| Prefix | Category | Applies When |
-|---|---|---|
-| TC-POS | Positive Behaviour | Always |
-| TC-NEG | Negative / Error Behaviour | Accepts input, calls an external system, or has a failure mode |
-| TC-BND | Boundary / Limits | Numeric ranges, limits, thresholds, dates, or pagination |
-| TC-RULE | Business Rules / Conditions | A calculation, decision logic, or configurable rule |
-| TC-ROLE | Roles / Permissions | Functionality gated by role, plan type, or user status |
-| TC-DATA | Data Conditions | Behaviour changes by data state (empty, partial, bulk, stale) |
-| TC-FAIL | Failure / Recovery | Multi-step process, integration, or async operation |
-| TC-SEC | Security | Authentication, authorization, user input reaching a query, or sensitive data |
-| TC-PERF | Performance | A stated response time, throughput, or concurrency expectation |
-| TC-A11Y | Accessibility | Adds or changes user-facing UI |
-| TC-COMPAT | Compatibility | Behaviour could differ across browsers, devices, screen sizes, or operating systems |
+| Prefix | Use when |
+|---|---|
+| POS | Always: the golden path of each functional requirement |
+| NEG | Input, an external call, a URL, or a failure mode |
+| BND | Ranges, limits, thresholds, dates, pagination |
+| RULE | A calculation, decision logic, or configurable rule |
+| ROLE | Behavior gated by role, plan or user status |
+| DATA | Behavior changes with data state (empty, partial, bulk, stale), at every level of nested data |
+| FAIL | Multi-step processes, integrations, async work, any network load |
+| SEC | Authentication, authorization, input reaching a query, stored text shown on screen, a direct URL, sensitive data. A read-only screen still qualifies |
+| PERF | A stated response time, throughput or concurrency |
+| A11Y | Added or changed user-facing UI |
+| COMPAT | Behavior that could differ by browser, device, screen size or OS |
 
-Use only the prefixes that genuinely apply. Don't force a category in to look thorough, and don't skip one that applies. TC-SEC, TC-PERF, TC-A11Y, and TC-COMPAT are the ones most often skipped in practice; include them whenever their trigger is met, even at Critical tier.
+SEC, FAIL, PERF, A11Y and COMPAT are the ones most often missed; include them whenever triggered, even at Critical.
 
-## Test case fields
+## Modules
 
-Written to `<ticket-id>-test-cases.csv` with this exact header row:
+Testers work one flow at a time, so cases are grouped by module: a screen area or flow a tester finishes in one sitting, named in the ticket's words, two to six per ticket (one for a small ticket). Every case belongs to one module; its Name is `<Module>: <scenario>`. Modules run in the order a tester meets them; within a module the order is POS, RULE, BND, DATA, NEG, FAIL, ROLE, SEC, PERF. Responsive layout and accessibility form the last module, `Layout and accessibility`.
 
-```
-ID,Name,Objective,Precondition,Priority,Status,Owner,Coverage,Covers,Technique,Level,Steps,Step Test Data,Step Expected Results
-```
+## Case fields
 
-**Case columns:**
+- **Name**: `<Module>: <scenario>`, specific (`Bucket table: group with 3 rules shows 3 rows`).
+- **Objective**: one sentence: what the case proves and why it matters.
+- **Precondition**: what must be true before step 1 of this case alone: the account or role, the record and its exact state, any flag or configuration. A negative case states the setup that makes it negative. No two cases share one, none names another case, and "User is logged in" alone is never enough. A module's shared setup is written once and joined in by the script. It is a numbered list, one condition per line. Records are named as the sources name them (the Acceptance Criteria's "run R", the example's "R1") or by their state, never with an invented code like `RUN-J` or `SP-1`, and words are written out in full ("salesperson", not "SP") unless the sources abbreviate them.
+- **Priority**: `High` (golden path, main error path, one record's data on another's screen, money, authentication, data loss), `Normal` (core business logic), `Low` (UI or cosmetic). At least one High per ticket.
+- **Covers**: at most three requirement IDs. A case covering more than one starts each expected result with the requirement it checks: `(R3) Status shows "Aktif"`.
+- **Level**: `UI`, `API`, `Integration`, `Database` or `E2E`, matching what the steps exercise.
+- **Steps**: one action per step, executable by someone who didn't write it; each with the exact data it uses and an observable expected result. The last result settles the case. A check of values already on screen belongs in the previous step's result, not in a "Read the X field" step.
+- **Status** is always `Draft` and **Owner** empty: the push into QMetry is the approval, under the reviewer's name. **Coverage** is the ticket key.
 
-- **ID**: `TC-<PREFIX>-<sequence>`. QMetry assigns its own key (`PROJ-TC-12`), so the ID is carried into the QMetry summary to stay traceable.
-- **Name**: short and specific, naming the scenario, not "test 1". QMetry's only mandatory field. `<ID> <Name>` together must fit in 255 characters.
-- **Objective**: one or two sentences on what this case proves and why it matters. Required here even though QMetry treats it as optional, since it is the only place a reviewer in QMetry sees intent.
-- **Precondition**: what must be true before step 1 can run, including environment, feature flag, and existing data state. "None" if genuinely none.
-- **Priority**: `High`, `Normal`, or `Low`, case-sensitive. `/qmetry-push` maps them to QMetry's priorities using `qmetry.priorityMap` in `qa.config.json` (for example `Normal` to `Medium`). High means money, authentication, or data loss is at stake; Normal means core business logic; Low means UI or cosmetic.
-- **Status**: `Draft`, always. The CSV is never marked `Approved`; the push into QMetry is the approval, made under the reviewer's name.
-- **Owner**: left empty. QMetry needs an Atlassian account ID, and a placeholder name would fail the create call.
-- **Coverage**: the Jira ticket key (`PROJ-123`). Becomes the QMetry requirement link.
-- **Covers**: the RTM Requirement ID(s) this validates (`R1`, or `"R1, R3"`).
-- **Technique**: which technique produced this case.
-- **Level**: `UI`, `API`, `Integration`, `Database`, or `E2E`.
+Every case runs alone, in any order. One case checks one thing.
 
-**Step columns:**
+**API cases**: never a real host or credential. Host `{{baseUrl}}`, auth `{{authToken}}`, paths only. The request step states method and path (body in its test data); its result states the status code and the fields asserted.
 
-- **Steps**: the actions the tester performs, one numbered line per step, in execution order. One action per line, not several folded together.
-- **Step Test Data**: for each step, the specific accounts, records, payloads, or values it uses, so a tester isn't left inventing them. `None` on the line of a step that needs none.
-- **Step Expected Results**: for each step, its observable outcome. Every step has one, so a tester executing in QMetry can mark each step Pass or Fail. The last step's expected result is the one that settles the case.
+## When the sources don't state the outcome
 
-### Step cells
+An expected result must be markable Pass or Fail. Where the ticket, PRD, Tech Spec and design don't say what happens:
 
-QMetry stores each step as its own record, so `/qmetry-push` splits the three step cells back into steps by their line numbers. The three cells are only lined up by those numbers, which is why these rules are strict:
+- Assert only what holds whatever the answer (no crash, no blank page, no other record's data), and list the open point under Gaps Flagged. If nothing holds either way, write no case.
+- Never drive the system outside its stated contract and then assert what it does.
+- Never defer the answer in a result ("whichever the backend returns", "not specified", "requires clarification"); `validate` rejects these.
+- Name contradictions between sources under Gaps Flagged instead of picking one.
 
-- Every line starts with its step number, a full stop, and a space: `1. `, `2. `, `3. `. Numbering starts at 1 and runs without gaps.
-- One line per step. A step, its test data, and its expected result never contain a line break of their own; write a longer payload on one line.
-- All three cells have the same number of lines for a case. Line 3 of `Step Test Data` and line 3 of `Step Expected Results` belong to line 3 of `Steps`.
-- When a step needs no test data, its line still exists and reads `None` (`2. None`). An expected result line is never `None`.
+## Web frontend baseline
 
-```
-TC-POS-01,...,UI,"1. Navigate to the Mapping Skor list screen.
-2. Open the Pilih Aksi dropdown on an Aktif row.","1. None
-2. Row config_id = CONFIG-1001","1. The list loads with Status badges.
-2. The dropdown shows ""Nonaktifkan Skor""."
-```
+A ticket whose summary contains "frontend" and that adds or changes a browser page gets the team's baseline checks, whatever the sources mention. They are generated by `scripts/draft-baseline.ts` from a few facts about the page (the agent's `# Baseline` block), with one RTM row per group.
 
-When a reviewer adds or removes a step, it has to be added to or removed from all three cells and the lines renumbered.
+| Group | Check | Applies when | Tier |
+|---|---|---|---|
+| URL handling | `malformed-id`, `unknown-id` | The page URL carries an ID | Smoke: malformed-id only; Critical, Full |
+| | `unknown-path` | Always | Smoke when the URL has no ID; Critical, Full |
+| | `invalid-query` | The page reads a query parameter | Critical, Full |
+| Loading and navigation | `switch-records`, `second-record` | The page shows one record of several | Critical, Full |
+| | `loading`, `network-retry`, `refresh` | The page loads data from the server | Critical, Full |
+| | `back` | The page is reached from another page | Critical, Full |
+| Safe display and access | `session` | The page needs a login | Critical, Full |
+| | `stored-text` | The page shows text a user typed | Critical, Full |
+| | `no-access` | The page is limited to some roles | Critical, Full |
+| | `view-only` | The page only shows data | Critical, Full |
+| Responsive layout | `responsive` (laptop at 150% scale, iPad Air portrait and landscape, one case with a step per size) | Always | Smoke: iPad Air portrait; Critical, Full |
+| | `resize` (free resizing from 1280 to 820 wide) | Always | Critical, Full |
 
-Keep test cases atomic: one test case checks one thing. Don't fold multiple requirements into a single case just because they're related.
+Build the page's URL from the ticket's page URL or menu path, never from an API path. Where the sources state a behavior for these checks (an error message, a login redirect), give its exact text as `errorState`; where they don't, the generated cases assert only what holds either way. Full tier adds checks for incomplete responses and repeated clicks, written by hand. A native mobile screen is not a web frontend ticket.
 
-**API-level cases**: never put a real hostname or a real credential in a test case. Use `{{baseUrl}}` for the host and `{{authToken}}` for auth, with paths only (`/v1/orders`). The request step states the method, path, and body (body in Step Test Data); its expected result states the status code and the response fields being asserted.
+## Verification and the report
 
-## QMetry mapping
+Reported in the agent's response, not in the CSVs:
 
-How each column becomes a QMetry test case, the call order, and where the case lands (folder, test cycle, test plan) are owned by the `qmetry-push` skill, not this standard. The QMetry folder is chosen at push time, which is why the CSV has no folder column.
+- **Coverage**: every requirement covered or marked GAP.
+- **Duplication**: drafted cases resembling existing QMetry cases, both keys named, or that the search couldn't run.
+- **Regression impact**: existing cases this ticket makes wrong, or that it couldn't be checked.
+- **Gaps flagged**, **automation candidates** (by ID, and the ones better kept manual), and an **audit trail** (tier, sources read, counts, date).
 
-When adding or renaming a column here, update the mapping table in `.claude/skills/qmetry-push/SKILL.md` and the CSV parser in `scripts/qmetry-api.ts` in the same change.
+`checklist.md` in this folder is the review checklist QA and Developers use at the review gate.
 
-## Verification rules
+## CSV files
 
-Three checks, all reported explicitly:
-
-1. **Requirement coverage**: fill the RTM "Covered By" column with the test case IDs validating each requirement. Every row must have at least one. Any row without one is a gap.
-2. **Duplication**: if existing test cases were accessible, name any drafted case resembling an existing one alongside the existing ID, so the reviewer merges instead of duplicating. If they weren't accessible, say so plainly rather than implying the check happened.
-3. **Regression impact**: if this ticket changes behavior existing test cases already cover, name those cases as needing an update. If it couldn't be checked, say so.
-
-## Reported in the response, not in the CSVs
-
-- **Overview**: ticket, feature in one line, coverage tier used, sources actually read, date.
-- **Automation candidates**: which drafted cases (by ID) are good automation candidates (stable, repeatable, high-value regression checks) versus better kept manual (exploratory, one-off, UI-judgment-heavy). A flag for the QA reviewer, not a decision made here.
-- **Gaps flagged**: anything the sources didn't cover clearly enough to draft a confident case for, plus every uncovered RTM row. Ambiguities and contradictions between sources go here too, named specifically.
-- **Audit trail**: coverage tier used, which sources were actually read, how many requirements and cases resulted, and the date.
-
-## Review checklist
-
-`checklist.md`, in this skill's folder, is the list drafted cases are checked against. Read it and run every item before writing output, recording each as Pass, Fail, Not applicable with a reason, or Could not check with a reason. Fix every Fail before writing the files, and put anything unfixable into Gaps Flagged rather than reporting it as passing.
-
-The same checklist is what QA uses at the review gate, and what Developers use when checking technical accuracy, so a case that passes here is already in the shape a reviewer expects.
+`write-draft` writes `docs/test-cases/<ticket>-test-cases.csv` (`ID,Name,Objective,Precondition,Priority,Status,Owner,Coverage,Covers,Technique,Level,Steps,Step Test Data,Step Expected Results`, one row per case, steps as numbered lines in three aligned cells, `None` for a step without data) and `<ticket>-rtm.csv` (`Requirement ID,Requirement,Type,Source,Covered By`). A reviewer editing a step by hand keeps the three step cells' numbering aligned and runs `validate`. How the columns become QMetry fields is owned by the `qmetry-push` skill.
 
 ## House style
 
-No em-dashes or en-dashes as mid-sentence punctuation. No unexplained jargon or acronym codes. Use "Developers", not "Development", for the role name.
+No em-dashes or en-dashes as mid-sentence punctuation. No unexplained jargon or acronym codes. "Developers", not "Development".

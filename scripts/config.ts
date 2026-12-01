@@ -14,10 +14,27 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseEnv } from "node:util";
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const CONFIG_FILE = join(REPO_ROOT, "qa.config.json");
 export const SCHEMA_FILE = join(REPO_ROOT, "qa.config.schema.json");
+
+/**
+ * Loads .env.<ENV> then .env from the repo root into process.env and returns the ENV name.
+ * A value already set (shell, CI, the first file) is never overridden, so .env.<ENV> wins over .env.
+ * ENV itself comes from the shell, else from .env, else "dev". Values are never printed.
+ */
+export function loadEnvFiles(): string {
+  const base = join(REPO_ROOT, ".env");
+  const fromFile = existsSync(base) ? parseEnv(readFileSync(base, "utf8")).ENV : undefined;
+  const env = (process.env.ENV || fromFile || "dev").trim();
+  for (const file of [join(REPO_ROOT, `.env.${env}`), base]) {
+    if (existsSync(file)) process.loadEnvFile(file);
+  }
+  process.env.ENV = env;
+  return env;
+}
 
 export interface QaConfig {
   team: { name: string; documentRole: string };
@@ -33,7 +50,77 @@ export interface QaConfig {
     markAiGenerated: boolean;
   };
   testCases: { defaultTier: "smoke" | "critical" | "full" };
+  /** API test automation (api-automation/). null when the section is absent. */
+  api: ApiConfig | null;
 }
+
+/**
+ * String values in the api section may hold {{env.NAME}} (read from .env at run time) and, in the
+ * login request, {{user.id}} / {{user.password}}. Hosts and secrets therefore stay in .env.
+ */
+export interface ApiLayer {
+  baseUrl: string;
+  headers: Record<string, string>;
+  /** "session": calls carry the session from `login`; "none": headers only. */
+  auth: "session" | "none";
+}
+
+export type ApiSession = { type: "cookie"; name: string } | { type: "bearer"; tokenPath: string };
+
+export interface ApiLogin {
+  layer: string;
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+  session: ApiSession;
+  /** Dot path in the login response body to the user's id, or null. */
+  userIdPath: string | null;
+}
+
+/** Field names of the response envelope, e.g. { status: "error", error_code, message, data, details }. */
+export interface ApiEnvelope {
+  status: string;
+  success: string;
+  error: string;
+  errorCode: string;
+  message: string;
+  data: string;
+  details: string;
+}
+
+/**
+ * The PostgreSQL database tests read and seed (api-automation/core/db.ts). Values are usually
+ * {{env.DB_*}}; the password must be. feature.json "database" overrides `database` for one ticket.
+ */
+export interface ApiDb {
+  host: string;
+  port: string;
+  user: string;
+  password: string;
+  database: string;
+  schema: string;
+  /** "require": encrypted, certificate not checked; "verify": checked against `sslCa`; "off": plain. */
+  ssl: "require" | "verify" | "off";
+  /** Path of the CA bundle for "verify", usually {{env.DB_SSL_CA}}. */
+  sslCa: string | null;
+}
+
+export interface ApiConfig {
+  /** ENV names where tests may create or change data. Never include production. */
+  writeEnvs: string[];
+  layers: Record<string, ApiLayer>;
+  login: ApiLogin | null;
+  /** Test users by name; `default` is the one tests log in as. */
+  users: Record<string, { id: string; password: string }>;
+  envelope: ApiEnvelope;
+  /** null when tests don't use a database. */
+  db: ApiDb | null;
+}
+
+const DEFAULT_ENVELOPE: ApiEnvelope = {
+  status: "status", success: "success", error: "error", errorCode: "error_code", message: "message", data: "data", details: "details",
+};
 
 export const DEFAULT_QMETRY_BASE_URL = "https://qtmcloud.qmetry.com/rest/api/latest";
 const PLACEHOLDER_SITE = "your-site.atlassian.net";
@@ -54,6 +141,7 @@ const DEFAULTS: QaConfig = {
     markAiGenerated: true,
   },
   testCases: { defaultTier: "critical" },
+  api: null,
 };
 
 export interface ConfigResult {
@@ -106,6 +194,159 @@ function bool(section: Record<string, unknown>, key: string, path: string, fallb
     return fallback;
   }
   return v;
+}
+
+function stringMap(v: unknown, path: string, errors: string[]): Record<string, string> {
+  if (v === undefined || v === null) return {};
+  if (!isObject(v)) {
+    errors.push(`"${path}" must be an object of name to string`);
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (typeof x !== "string") errors.push(`"${path}.${k}" must be a string`);
+    else out[k] = x;
+  }
+  return out;
+}
+
+const ENV_REF = /\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\s*(?:number|boolean)\s*)?\}\}/g;
+
+/** Every {{env.NAME}} the api section refers to, so doctor can check they are set. */
+export function apiEnvRefs(api: ApiConfig): string[] {
+  const names = new Set<string>();
+  const walk = (v: unknown) => {
+    if (typeof v === "string") for (const m of v.matchAll(ENV_REF)) names.add(m[1]);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (isObject(v)) Object.values(v).forEach(walk);
+  };
+  walk(api);
+  return [...names].sort();
+}
+
+function readApi(raw: unknown, errors: string[], warnings: string[]): ApiConfig | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isObject(raw)) {
+    errors.push('"api" must be an object');
+    return null;
+  }
+
+  const writeEnvs: string[] = [];
+  if (raw.writeEnvs !== undefined) {
+    if (!Array.isArray(raw.writeEnvs) || raw.writeEnvs.some((e) => typeof e !== "string" || !e.trim())) {
+      errors.push('"api.writeEnvs" must be a list of ENV names, e.g. ["dev"]');
+    } else {
+      writeEnvs.push(...raw.writeEnvs.map((e: string) => e.trim()));
+    }
+  }
+  if (writeEnvs.some((e) => /^prod/i.test(e))) errors.push('"api.writeEnvs" must never include production');
+
+  const layers: Record<string, ApiLayer> = {};
+  if (!isObject(raw.layers) || !Object.keys(raw.layers).length) {
+    errors.push('"api.layers" must name at least one layer, e.g. { "main": { "baseUrl": "{{env.API_BASE_URL}}" } }');
+  } else {
+    for (const [name, def] of Object.entries(raw.layers)) {
+      const path = `api.layers.${name}`;
+      if (!isObject(def)) {
+        errors.push(`"${path}" must be an object`);
+        continue;
+      }
+      const auth = def.auth ?? "session";
+      if (auth !== "session" && auth !== "none") errors.push(`"${path}.auth" must be "session" or "none"`);
+      layers[name] = {
+        baseUrl: str(def, "baseUrl", `${path}.baseUrl`, "", errors),
+        headers: stringMap(def.headers, `${path}.headers`, errors),
+        auth: auth === "none" ? "none" : "session",
+      };
+      if (!def.baseUrl) errors.push(`"${path}.baseUrl" is required`);
+    }
+  }
+
+  let login: ApiLogin | null = null;
+  if (isObject(raw.login)) {
+    const l = raw.login;
+    const layer = str(l, "layer", "api.login.layer", Object.keys(layers)[0] ?? "", errors);
+    if (!layers[layer]) errors.push(`"api.login.layer" names "${layer}", which is not in api.layers`);
+    const s = l.session;
+    let session: ApiSession = { type: "cookie", name: "session" };
+    if (!isObject(s) || (s.type !== "cookie" && s.type !== "bearer")) {
+      errors.push('"api.login.session" must be { "type": "cookie", "name": "<cookie>" } or { "type": "bearer", "tokenPath": "data.token" }');
+    } else if (s.type === "cookie") {
+      session = { type: "cookie", name: str(s, "name", "api.login.session.name", "", errors) };
+    } else {
+      session = { type: "bearer", tokenPath: str(s, "tokenPath", "api.login.session.tokenPath", "", errors) };
+    }
+    if (l.body !== undefined && !isObject(l.body)) errors.push('"api.login.body" must be an object');
+    login = {
+      layer,
+      method: str(l, "method", "api.login.method", "POST", errors).toUpperCase(),
+      path: str(l, "path", "api.login.path", "", errors),
+      headers: stringMap(l.headers, "api.login.headers", errors),
+      body: isObject(l.body) ? l.body : {},
+      session,
+      userIdPath: nullableStr(l, "userIdPath", "api.login.userIdPath", errors),
+    };
+    if (!l.path) errors.push('"api.login.path" is required');
+  } else if (raw.login !== undefined && raw.login !== null) {
+    errors.push('"api.login" must be an object or null');
+  }
+  if (!login && Object.values(layers).some((x) => x.auth === "session")) {
+    errors.push('"api.login" is required when a layer has "auth": "session"');
+  }
+
+  const users: Record<string, { id: string; password: string }> = {};
+  if (raw.users !== undefined) {
+    if (!isObject(raw.users)) errors.push('"api.users" must be an object of user name to { id, password }');
+    else {
+      for (const [name, u] of Object.entries(raw.users)) {
+        if (!isObject(u)) {
+          errors.push(`"api.users.${name}" must be { "id": ..., "password": ... }`);
+          continue;
+        }
+        users[name] = { id: str(u, "id", `api.users.${name}.id`, "", errors), password: str(u, "password", `api.users.${name}.password`, "", errors) };
+      }
+    }
+  }
+  if (login && !users.default) errors.push('"api.users.default" is required when "api.login" is set');
+  for (const [name, u] of Object.entries(users)) {
+    if (!/\{\{\s*env\./.test(u.password)) errors.push(`"api.users.${name}.password" must be a {{env.NAME}} reference; passwords never go in qa.config.json`);
+  }
+
+  const envelope: ApiEnvelope = { ...DEFAULT_ENVELOPE };
+  if (raw.envelope !== undefined) {
+    const e = stringMap(raw.envelope, "api.envelope", errors);
+    for (const key of Object.keys(e)) {
+      if (key in DEFAULT_ENVELOPE) envelope[key as keyof ApiEnvelope] = e[key];
+      else errors.push(`"api.envelope.${key}" is not a setting; use ${Object.keys(DEFAULT_ENVELOPE).join(", ")}`);
+    }
+  }
+
+  let db: ApiDb | null = null;
+  if (isObject(raw.db)) {
+    const d = raw.db;
+    const ssl = d.ssl ?? "require";
+    if (ssl !== "require" && ssl !== "verify" && ssl !== "off") errors.push('"api.db.ssl" must be "require", "verify" or "off"');
+    db = {
+      host: str(d, "host", "api.db.host", "", errors),
+      port: str(d, "port", "api.db.port", "5432", errors),
+      user: str(d, "user", "api.db.user", "", errors),
+      password: str(d, "password", "api.db.password", "", errors),
+      database: str(d, "database", "api.db.database", "", errors),
+      schema: str(d, "schema", "api.db.schema", "public", errors),
+      ssl: ssl === "verify" || ssl === "off" ? ssl : "require",
+      sslCa: nullableStr(d, "sslCa", "api.db.sslCa", errors),
+    };
+    for (const key of ["host", "user", "password", "database"] as const) {
+      if (!d[key]) errors.push(`"api.db.${key}" is required`);
+    }
+    if (!/\{\{\s*env\./.test(db.password)) errors.push('"api.db.password" must be a {{env.NAME}} reference; passwords never go in qa.config.json');
+    if (db.ssl === "verify" && !db.sslCa) errors.push('"api.db.sslCa" is required when "api.db.ssl" is "verify"');
+  } else if (raw.db !== undefined && raw.db !== null) {
+    errors.push('"api.db" must be an object or null');
+  }
+
+  if (!writeEnvs.length) warnings.push('"api.writeEnvs" is empty, so API tests that create or change data are skipped everywhere');
+  return { writeEnvs, layers, login, users, envelope, db };
 }
 
 interface SchemaShape {
@@ -225,6 +466,7 @@ export function loadConfig(): ConfigResult {
       markAiGenerated: bool(qmetry, "markAiGenerated", "qmetry.markAiGenerated", DEFAULTS.qmetry.markAiGenerated, errors),
     },
     testCases: { defaultTier: tier as QaConfig["testCases"]["defaultTier"] },
+    api: readApi(raw.api, errors, warnings),
   };
 
   return { config, file: CONFIG_FILE, exists: true, errors, warnings };

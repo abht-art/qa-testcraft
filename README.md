@@ -19,18 +19,20 @@ Any team can use it: clone the repository, add a QMetry token to `.env`, run `/q
 
 ```mermaid
 flowchart TD
-    J[Jira ticket<br/>+ PRD, Tech Spec, Figma] --> TC["/test-craft PROJ-123<br/>gathers inputs in the conversation"]
-    TC -->|ticket text, issue ID, design notes| AG["test-craft agent<br/>Opus 5.5, read-only"]
-    SK[(test-case-design skill<br/>standard + checklist)] -.loaded first.-> AG
+    J[Jira ticket<br/>+ PRD, Tech Spec, Figma] --> TB["ticket-brief agent<br/>writes the brief file<br/>(documents, design, ticket index)"] --> TC["/test-craft PROJ-123<br/>asks every question in one message"]
+    TC -->|brief path, issue ID, answers| AG["test-craft agent<br/>Opus 5.5, read-only<br/>reads the ticket from Jira"]
+    SK[(test-case-design skill<br/>the standard)] -.read when drafting starts.-> AG
     QS[(QMetry<br/>existing cases)] -.search-testcases<br/>duplicate + regression check.-> AG
-    AG --> RTM[1 Build the Requirement<br/>Traceability Matrix]
-    RTM --> TQ[2 Pick techniques] --> DR[3 Draft cases] --> VF[4 Verify coverage,<br/>duplicates, regression] --> CL[5 Run the checklist]
-    CL --> VAL{validate<br/>passes?}
-    VAL -->|no: fix and rewrite| DR
-    VAL -->|yes| CSV[/docs/test-cases/<br/>proj-123-test-cases.csv<br/>proj-123-rtm.csv/]
-    CSV --> PR["Human review gate<br/>QA + Developers review the CSVs"]
+    AG --> DR[Compact draft<br/>requirements, modules, cases, baseline facts]
+    DR --> WD["write-draft: numbers, orders,<br/>adds baseline cases, renders CSVs"]
+    WD --> VAL{validate<br/>passes?}
+    VAL -->|no: fix the draft| DR
+    VAL -->|yes| CSV[/docs/test-cases/<br/>proj-123-test-cases.csv.locked<br/>proj-123-rtm.csv.locked/]
+    CSV --> RS["/qa-review PROJ-123<br/>unlocks the CSVs, review clock starts"]
+    RS --> PR["Human review gate<br/>QA + Developers review the CSVs"]
     PR -->|changes needed| CSV
-    PR -->|approved| QP["/qmetry-push PROJ-123"]
+    PR -->|approved| RD["/qa-review PROJ-123 done<br/>review clock stops, CSVs read-only"]
+    RD --> QP["/qmetry-push PROJ-123<br/>(same day or later)"]
     QP --> DRY["Dry run: CSV lint, config,<br/>priorities, folder, plan,<br/>cases already linked in QMetry?"]
     DRY -->|problems| STOP[Stop, nothing created]
     DRY -->|plan shown| YES{Explicit yes<br/>+ permission prompt}
@@ -70,12 +72,15 @@ sequenceDiagram
 | Piece | What it does |
 |---|---|
 | `/qa-setup` command | Creates `qa.config.json` from `qa.config.example.json` and fills it with live values: Jira site and project from the Atlassian MCP; QMetry project, priorities, statuses and folders from `scripts/qmetry-api.ts` |
-| `/test-craft` command + `test-craft` agent | Pulls a Jira ticket (and its linked Figma design), builds the Requirement Traceability Matrix, designs test cases, checks QMetry for duplicates, runs the review checklist and `validate`, and writes two CSVs to `docs/test-cases/` |
+| `ticket-brief` agent | Reads the Jira ticket, PRD and Tech Spec sections and the Figma design, and writes the documents, design notes and an index of the ticket into one brief file, so the raw tool output stays out of the main conversation; lists the unstated behavior `/test-craft` asks you about. The `test-craft` agent reads the ticket itself from Jira, so it isn't copied |
+| `/test-craft` command + `test-craft` agent | Pulls a Jira ticket (and its linked Figma design), checks QMetry for duplicates, and designs the requirements and test cases as a compact draft that `write-draft` turns into two validated CSVs in `docs/test-cases/` |
+| Run monitor (`scripts/run-monitor.ts` + `test-craft-reporter` agent) | Times every test-craft step, samples CPU and memory, counts tokens and tool calls, and writes a run report to `docs/run-reports/`. A background agent then adds what went right, what went wrong, and what to change |
 | `test-case-design` skill | The test case standard: coverage tiers, techniques, CSV format, review checklist |
+| `/qa-review` command | Starts and finishes the review of a ticket's drafted CSVs, which stay locked until it starts, and records the review's times for the weekly metrics |
 | `/qmetry-push` command + `qmetry-push` skill | Pushes reviewed test cases into QMetry: subfolder, test cases with steps and labels, Jira links, test cycle, test plan. Dry run first, a push log throughout, verification at the end, rollback on request |
 | `sprint-qa-plan` skill | Generates the Sprint QA Planning & Sign-off document in `docs/qa-planning/` |
 | `scripts/qmetry-endpoints.ts` | The QMetry Open API as typed functions, one per endpoint (`testCases.create`, `requirements.linkTestCases`, `testPlans.unlinkTestCycles`, ...), over one transport with auth, timeouts and safe retries |
-| `scripts/qmetry-api.ts` | The CLI behind `/qa-setup` and `/qmetry-push`: doctor, lookups, `search-testcases`, `testcase`, `validate`, push, verify, rollback |
+| `scripts/qmetry-api.ts` | The CLI behind `/test-craft`, `/qa-setup` and `/qmetry-push`: doctor, lookups, `search-testcases`, `testcase`, `validate`, `write-draft`, push, verify, rollback |
 | `scripts/config.ts` | Loads `qa.config.json` and checks it against `qa.config.schema.json` |
 | `scripts/qmetry-import-results.ts` | CI step that imports Playwright results into an existing QMetry test cycle |
 
@@ -186,7 +191,7 @@ It reports the Node version, your config, whether the token works, your project'
 ### 7. Try it end to end
 
 1. Draft cases for a small ticket: `/test-craft PROJ-123 smoke`
-2. Read `docs/test-cases/proj-123-test-cases.csv` and fix anything wrong. This is the review gate, not a formality.
+2. Start the review with `/qa-review PROJ-123`, which unlocks the CSVs. Read `docs/test-cases/proj-123-test-cases.csv` and fix anything wrong. This is the review gate, not a formality. Finish with `/qa-review PROJ-123 done`.
 3. Push them: `/qmetry-push PROJ-123`. It runs a dry run first, shows the plan, and waits for your yes.
 4. Check the cases in QMetry, then try `/qmetry-push PROJ-123 rollback` on a throwaway ticket to see the undo path before you need it.
 
@@ -216,10 +221,58 @@ Because push logs are local, resume and rollback must run on the machine that di
 ```
 
 - Coverage tier is `smoke`, `critical` (the default, from `testCases.defaultTier`), or `full`.
-- Output: `docs/test-cases/proj-123-test-cases.csv` (one row per case, with steps, test data and expected results as matching numbered lines) and `docs/test-cases/proj-123-rtm.csv`.
+- Output: `docs/test-cases/proj-123-test-cases.csv` (one row per case, with steps, test data and expected results as matching numbered lines) and `docs/test-cases/proj-123-rtm.csv`, both written locked (`.csv.locked`) until the reviewer starts the review (see [Review the drafted test cases](#review-the-drafted-test-cases)).
+- Web frontend tickets (summary contains "frontend") always get the team's baseline checks: URL handling, built from the page URL in the ticket description, or from its menu path when it gives none (malformed ID, unknown ID, unknown path, invalid query values), responsive layout (one case covering the team's laptop at 150% display scale and iPad Air portrait and landscape, plus freely resizing the screen in the browser's Responsive mode), loading and navigation robustness (switching records before one loads, loading state, network failure and retry, refresh, browser Back), and safe display and access (stored text shown as text, expired session, no access, no changes made by a view-only page). Their depth follows the tier; see "Web frontend baseline" in `.claude/skills/test-case-design/SKILL.md`. The agent only names the page facts and the checks that apply; `scripts/draft-baseline.ts` writes the cases, so they are the same on every ticket and cost no drafting time.
+- The agent writes a compact draft (`docs/test-cases/<ticket>-draft.md`): each requirement once, each module's setup once, each case as a header line and one line per step. `write-draft` numbers the IDs, orders the rows by module, joins the setup into every Precondition as a numbered list, computes the RTM's Covered By, and writes the CSVs only when they pass `validate`. Writing less is what keeps a high-effort run short; the number of scenarios is never capped.
+- Before drafting, `/test-craft` asks about outcomes the ticket and design leave unstated (ordering, counts, empty states, error messages, where links lead). Answers become requirements; points left open are flagged as gaps, and no case invents an outcome for them.
+- Cases are grouped by module (one flow or screen area, such as `Detail load` or `Bucket table`), not by category: each Name starts with its module, a module's positive, negative and boundary cases sit together with the positive flow first, and the push keeps that order in QMetry and in the test cycle, so a tester runs one module end to end.
 - Every drafted case is `Draft`. QA reviews the CSVs, and Developers check technical accuracy, before anything goes into QMetry.
 - Duplicates are checked against QMetry only, through the read-only search. Local CSVs of other tickets are not read, since they may be unreviewed drafts.
-- The agent runs on a pinned model (`claude-sonnet-5`, `effort: high`) so every teammate's drafts come from the same model. `CLAUDE.md` explains when to change it.
+- The agent runs on a pinned model (`claude-opus-5-5`, `effort: high`) so every teammate's drafts come from the same model. `CLAUDE.md` explains when to change it. It always runs at `effort: high`, whatever the tier or ticket size, for the quality of the test cases.
+
+#### Without Jira access
+
+```
+/test-craft-manual PROJ-123 critical --issue-id 13227
+```
+
+For teams without the Jira MCP. It asks you to paste the ticket title and full description (the Acceptance Criteria included), never fetches anything from Jira, Confluence or Figma, and then drafts exactly as `/test-craft` does: same questions about unstated behavior, same agent, same CSVs and run report.
+
+- `--issue-id` is the ticket's numeric Jira ID, optional for drafting but needed by `/qmetry-push`. Find it by opening `https://<your-site>.atlassian.net/rest/api/3/issue/PROJ-123?fields=id` in a browser logged into Jira and copying `"id"`.
+- PRD and Tech Spec are local files (`--prd`, `--spec`); for a frontend ticket, give a PDF or image exported from Figma with `--figma`, or skip the design when asked.
+- `/qmetry-push` asks for the issue ID and ticket title when the Jira MCP isn't available.
+
+### Run reports
+
+Every test-craft run gets a report at `docs/run-reports/<ticket>-<yyyymmdd-hhmmss>/report.md`, with no extra step:
+
+- **Total and per step:** wall time for the whole run and for each step (Steps 1 to 4: search, draft, render and validate, report), split into time waiting on the model and time running tools, with each step's share of the run.
+- **Ticket brief:** how long the `ticket-brief` agent took to read the ticket and its sources, its tokens and slowest calls, the time spent on your answers before the draft started, and the end to end time from the brief's start to the draft's end.
+- **Resources:** CPU time used, average and peak CPU, and average and peak memory, overall and per step, with a timeline. Sampled once a second from the Claude Code process and its child processes.
+- **Tokens and tool calls:** input, cache and approximate output tokens; every tool call with its timing and result; the slowest calls and longest model turns.
+- **What went right and wrong:** automatic checks (CSVs written, `validate` result and retries, QMetry searches, tool errors, turns against the limit), then an Assessment written by the `test-craft-reporter` agent, which `/test-craft` starts in the background after the draft. It explains causes, checks the agent's summary against the evidence, and recommends changes.
+
+How it works: `SubagentStart` and `SubagentStop` hooks in `.claude/settings.json` run `scripts/run-monitor.ts`. The start hook launches a background sampler; the stop hook stops it, reads the agent's transcript, and writes the report. A `ticket-brief` run is kept under `docs/run-reports/.briefs/` until the same ticket's test-craft run finishes, then moves into that report folder as `brief.json`. The agent only drops a marker at each step (`node scripts/run-monitor.ts mark "<step>"`), so steps can be timed.
+
+- Model inference runs on Anthropic's servers, so its compute is not in the CPU and memory figures; tokens measure model work. The figures include anything the main conversation did at the same time.
+- macOS and Linux only (the sampler uses `ps`). On other systems the report has timings and tokens but no CPU or memory.
+- Turn it off with `QA_RUN_MONITOR=off` in the environment Claude Code starts from.
+- Rebuild a report from any agent transcript: `node scripts/run-monitor.ts report ~/.claude/projects/<project>/<session>/subagents/agent-<id>.jsonl`.
+
+### Review the drafted test cases
+
+```
+/qa-review PROJ-123          start: unlocks the CSVs and records when the review began
+/qa-review PROJ-123 done     finish: records when it ended (and, optionally, your hands-on minutes)
+/qa-review PROJ-123 status   who is reviewing, since when, and the review time so far
+```
+
+A file can't report when someone opens it, so the drafted CSVs stay locked (`proj-123-test-cases.csv.locked`) until the reviewer starts the review: unlocking them is what records the start. Marking it done records the end and makes the CSVs read-only, so the push can happen the same day or days later without changing the review time.
+
+- **Changes after done:** run `/qa-review PROJ-123` again to reopen it. That starts a new round, and the push refuses a test case CSV changed since the review was marked done.
+- **A re-draft** (`/test-craft PROJ-123` again) ends an open round at the time the new CSVs are written, locks them again, and keeps the earlier rounds: review time is every round added up, without the gaps between them.
+- **Forgot to mark it done:** `/qmetry-push` asks when the review ended and records it as reported, not measured. CSVs drafted before the review gate push with the reviewer's estimate (`--review-minutes`).
+- The times are in `docs/test-cases/proj-123-timeline.json`, the ticket's timeline: every drafting run (recorded when the test-craft run ends) and every review round. The scripts own it: never edit or delete it. The push copies the times onto the QMetry test cycle, so to push from another machine, copy the timeline along with the CSVs.
 
 ### Push reviewed test cases into QMetry
 
@@ -232,6 +285,27 @@ Because push logs are local, resume and rollback must run on the machine that di
 - Stops if QMetry already has cases linked to the ticket, unless you confirm adding to them (`--allow-existing`).
 - If it stops partway, run the same command again: it resumes from the push log.
 - Undo: `/qmetry-push PROJ-123 rollback` shows what would be deleted (cases, cycle, the plan if the push created it, subfolder; never labels) and deletes only after you confirm.
+- Puts the test cycle in a test cycle folder with the same path as the test cases (`Sprint_27/PROJ-123 Export orders to CSV`), creating the main folder there if it is missing.
+- Adds a comment to the test cycle with when the test matrix was drafted and reviewed (both from the ticket's timeline) and pushed, and the matrix creation time (drafting plus review), for the weekly metrics.
+
+### Weekly QA metrics
+
+```bash
+node scripts/qmetry-api.ts metrics                     # last complete week, Monday to Sunday
+node scripts/qmetry-api.ts metrics --week 2026-10-12   # the week starting that Monday
+```
+
+Prints, for every ticket pushed into the project that week by any QA engineer:
+
+- **Avg. test matrix creation time (hrs):** drafting time plus review time. Drafting is every test-craft run that wrote the ticket's CSVs, added up: each run's ticket brief (reading the ticket and its sources) plus the test-craft agent's own time from its start to its end. The time spent answering the brief's questions, and the time between a draft and a re-draft, don't count; the run report still shows them. Review is `/qa-review` start to done, every round added up. Time waiting for a reviewer, and between the review and the push, is reported separately (`waitingForReviewHours`, `waitingForPushHours`) and not counted, nor is `requestToPushHours`, the elapsed time from draft start to push. The reviewer's own estimate of hands-on time, when given, is `activeReviewHours`.
+- **Avg. test scenarios per feature:** test cases in each ticket's test cycle. One Jira ticket is one feature.
+
+Each figure is shown for the team and per reviewer, with a row per ticket. Nobody fills anything in, and nothing is stored apart from QMetry: each push adds a comment to its test cycle (`Test matrix for PROJ-123: drafted <start> to <end>, 5 minutes of drafting, pushed <time>, 41 scenarios. Reviewed by <name> from <start> to <end>, 27 minutes, 20 active minutes (measured). Matrix creation time: 32 minutes (drafting 5 + review 27).`), and `metrics` reads the comments of the cycles created that week. Anyone can run it from any machine and gets the same numbers. (QMetry's own audit history for a cycle can't be written or read through its API, so a comment carries the times.)
+
+- A ticket has no creation time when it was pushed before the push recorded draft or review times, when it was drafted with `QA_RUN_MONITOR=off`, or when it was pushed from a machine without its timeline. Its scenario count still counts.
+- Review times the reviewer gave at push time, rather than recorded with `/qa-review`, are marked `reported` and listed in `notes`.
+- Test cases created by hand in QMetry, outside `/qmetry-push`, are not counted.
+- A week follows the dates QMetry records each cycle as created on.
 
 ### The CLI directly
 
@@ -243,16 +317,21 @@ node scripts/qmetry-api.ts projects                                  # QMetry-en
 node scripts/qmetry-api.ts meta                                      # priorities, statuses, label count
 node scripts/qmetry-api.ts folders                                   # test case folders with full paths
 node scripts/qmetry-api.ts plans                                     # test plans
-node scripts/qmetry-api.ts search-testcases --text "login" --limit 20    # existing cases by key/summary
+node scripts/qmetry-api.ts search-testcases --text "login" --text "logout" --limit 20    # existing cases by key/summary, one search per --text
 node scripts/qmetry-api.ts search-testcases --issue-id 13210         # cases linked to a ticket
-node scripts/qmetry-api.ts testcase --key PROJ-TC-3                  # one case with its steps
+node scripts/qmetry-api.ts testcase --key PROJ-TC-3,PROJ-TC-4        # cases with their steps
 node scripts/qmetry-api.ts validate --ticket PROJ-123                # lint the CSVs, no network
+node scripts/qmetry-api.ts write-draft --ticket PROJ-123 --draft docs/test-cases/proj-123-draft.md [--brief <brief>]   # the agent's draft to both CSVs, written locked and only if they pass
+node scripts/qmetry-api.ts review-start --ticket PROJ-123 --reviewer "Name"     # unlock the CSVs, review clock starts
+node scripts/qmetry-api.ts review-done --ticket PROJ-123 [--active-minutes 20] [--at "2026-10-27 17:30"]   # review clock stops, CSVs read-only
+node scripts/qmetry-api.ts review-status --ticket PROJ-123             # the review rounds and what comes next
 node scripts/qmetry-api.ts create-folder --name Sprint_27 --root
-node scripts/qmetry-api.ts push --ticket PROJ-123 --issue-id 13210 --reviewer "Name" --name PROJ-123 \
+node scripts/qmetry-api.ts push --ticket PROJ-123 --issue-id 13210 --reviewer "Name" --name "PROJ-123 Export orders to CSV" \
      --folder Sprint_27 --new-plan "Sprint 27"                       # dry run
 node scripts/qmetry-api.ts push ... --confirm                        # the push
 node scripts/qmetry-api.ts verify --ticket PROJ-123                  # re-check a pushed ticket
 node scripts/qmetry-api.ts rollback --ticket PROJ-123                # list what a rollback would delete
+node scripts/qmetry-api.ts metrics [--week 2026-10-12]               # weekly creation time and scenarios per feature
 ```
 
 Output is JSON on stdout, progress on stderr. `QTM_DEBUG=1` traces every API call (method, path, status, time) without the key. The API reference is at https://app.swaggerhub.com/apis-docs/qmetry-ada/qtm4j_cloud/restapi; the instance-wide rate limit is 10,000 calls an hour, and the scripts back off and honor `Retry-After`.
@@ -406,7 +485,16 @@ Nothing is ever created on exit codes 2 or 3.
 | Message | Fix |
 |---|---|
 | `CSV not found` | Run `/test-craft <ticket-id>` first |
+| `Review: ... CSVs are locked: nobody has started reviewing them` | The reviewer runs `/qa-review <ticket-id>`, reviews, then `/qa-review <ticket-id> done` |
+| `Review: ... never marked it done` | Ask the reviewer when they finished: `/qa-review <ticket-id> done` (with the time), or pass `--review-ended "<time>"` to the push |
+| `Review: ... changed after the review was marked done` | The reviewer reopens it with `/qa-review <ticket-id>`, checks the change, and marks it done again |
+| `Review: No review is recorded` | CSVs drafted before the review gate. Ask the reviewer roughly how long it took and pass `--review-minutes <n>` |
 | `CSV standard: ...` or a `validate` problem | Fix what it names (the code, such as F7 or H3, is the checklist item), then have it re-reviewed |
+| `CSV line N: a quote inside an unquoted field` / `text after a closing quote` | A hand edit broke the quoting. Wrap the whole cell in double quotes and double any quote inside it (`"say ""hi"""`) |
+| `T4: R3 is not covered by any case` | Add a case, or write `GAP` in Covered By and list the requirement under Gaps Flagged |
+| `X3: ... have the same steps` / `F5: ... share the same Precondition` | Two cases are the same, or only differ by punctuation; merge them or write each case's own setup |
+| `H3: ... contains a host` / `writes out a password value` | Use `{{baseUrl}}` and a path; use `{{password}}` or a clearly fake value such as `wrong-password` |
+| `H4: ... is an API case but ...` | Give an API case a step with the method and path, and an expected result with the HTTP status code, or set its Level to what it really exercises |
 | `CSV header does not match the test-case-design standard` | Restore the header; columns are parsed by name and order |
 | `line N of "Steps" does not start with "N. "` / `step cells have different line counts` | Every step needs a numbered line, from 1 without gaps, in Steps, Step Test Data and Step Expected Results |
 | `Priority "X" (CSV "Y") not in QMetry` | Fix `qmetry.priorityMap`, or pass `--priority-map Y=RealName`. `doctor` lists the real ones |
@@ -415,6 +503,10 @@ Nothing is ever created on exit codes 2 or 3.
 | `Folder "X" matches several folders` | Pass `--folder-id` with the ID from `folders` |
 | `Folder "A/B" already exists and this push did not create it` | Use another subfolder name, or remove the leftover folder in QMetry |
 | `<ticket> already has N test case(s) linked in QMetry` | Someone may have pushed it from another machine. Check the listed keys; `--allow-existing` only if adding to them is intended |
+| `QMetry already has a folder for <ticket>` / `... carry the label <ticket> but are not linked` | An earlier push, from any machine, created cases and may have stopped before linking them. Check the folder in QMetry; resume it from the machine that has its push log, or `--allow-existing` only if adding to it is intended |
+| `Another push of <ticket> started at the same time` | Two pushes ran together; this one removed its own empty folder and stopped. Check QMetry, then push again with `--after-rollback` only if still needed |
+| `... records a rollback. To push again, add --after-rollback` | The ticket was rolled back. `--after-rollback` archives the old log and starts a new push |
+| `Folder ... already holds test cases this push did not create` | A resume found a folder of the same name with someone else's cases; nothing was created. Check which push owns it |
 | `Test plan X not found` / `A test plan named "X" already exists` | Use a key from `plans`, or `--plan <key>` for the existing one |
 | `Already pushed: ... is complete` | Change the cases in QMetry, or roll the push back first |
 | `... records a rollback` | Move that push log aside, then push again |
@@ -440,22 +532,31 @@ Nothing is ever created on exit codes 2 or 3.
 ```
 .claude/
   agents/test-craft.md            drafting workflow (model and tools in the frontmatter)
+  agents/ticket-brief.md          reads a ticket and its sources into a brief file for test-craft
+  agents/test-craft-reporter.md   writes the Assessment in a test-craft run report
   commands/qa-setup.md            /qa-setup (creates qa.config.json)
   commands/test-craft.md          /test-craft
+  commands/test-craft-manual.md   /test-craft-manual (pasted ticket content, no Jira MCP)
+  commands/qa-review.md           /qa-review (starts and finishes the review, recording its times)
   commands/qmetry-push.md         /qmetry-push
   skills/test-case-design/        test case standard and review checklist
   skills/qmetry-push/             CSV to QMetry mapping, checks, push log, resume, rollback
   skills/sprint-qa-plan/          sprint QA planning document
-  settings.json                   permissions (the ignore list): .env and noise denied, pushes ask, read-only commands allowed
+  settings.json                   permissions (the ignore list): .env and noise denied, pushes ask, read-only commands allowed; run monitor hooks
 scripts/
   qmetry-endpoints.ts             QMetry Open API, one typed function per endpoint
-  qmetry-api.ts                   CLI: doctor, lookups, search, validate, push, verify, rollback
+  qmetry-api.ts                   CLI: doctor, lookups, search, validate, write-draft, push, verify, rollback
+  draft.ts                        the agent's draft format, rendered into the two CSVs
+  review.ts                       the review gate: locked drafts, review rounds and their times
+  draft-baseline.ts               web frontend baseline cases, generated from a few facts about the page
   config.ts                       loads qa.config.json and checks it against the schema
   qmetry-import-results.ts        Playwright results into a QMetry test cycle (CI)
+  run-monitor.ts                  run reports: step timing, CPU and memory sampling, tokens, findings
 qa.config.example.json            the template /qa-setup copies to qa.config.json
 qa.config.schema.json             what each setting means and accepts
 .env.example                      template for .env
-docs/                             generated output, gitignored (test cases, push logs, sprint plans)
+docs/                             generated output, gitignored (test cases, push logs, sprint plans, run reports)
+  audit/                          left over from an earlier version; nothing writes or reads it now, safe to archive
 ```
 
 ## Known limitations
